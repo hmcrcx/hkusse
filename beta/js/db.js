@@ -3,7 +3,7 @@ import { buildSearchQueryParams, formatManifestVersion } from "./utils.js";
 // Replace with your deployed Cloudflare Worker URL (or custom domain, e.g. https://api.yourdomain.com).
 // Can also be overridden at runtime via `window.USSE_API_BASE_URL` for local staging.
 const DEFAULT_API_BASE_URL = "https://usse-prn-api.hmc-95b.workers.dev";
-const LOCAL_AUTOCOMPLETE_URL = "autocomplete_dict.json";
+const DEFAULT_AUTOCOMPLETE_URL = "https://pub-7de3fa8b78e54f57a851057cf025b57c.r2.dev/public/autocomplete_dict.json";
 
 let apiReady = false;
 let currentManifest = null;
@@ -53,23 +53,16 @@ async function fetchJson(url, { signal, cache = "no-store" } = {}) {
 async function fetchAutocompleteDictionary(meta) {
     const dictHash = meta?.autocompleteSha256 || meta?.autocomplete?.sha256 || "";
     const query = dictHash ? `?v=${encodeURIComponent(dictHash)}` : "";
-    const candidates = [];
-
-    if (meta?.autocompleteUrl) {
-        candidates.push(`${meta.autocompleteUrl}${query}`);
-    }
-    candidates.push(`${LOCAL_AUTOCOMPLETE_URL}${query}`);
-
-    for (const url of candidates) {
-        try {
-            const dictionary = await fetchJson(url, { cache: dictHash ? "force-cache" : "no-store" });
-            if (dictionary && typeof dictionary === "object") {
-                window.pimDictionary = dictionary;
-                return true;
-            }
-        } catch (err) {
-            console.warn(`Autocomplete dictionary fetch failed (${url}):`, err);
+    const dictUrl = meta?.autocompleteUrl || DEFAULT_AUTOCOMPLETE_URL;
+    const url = `${dictUrl}${query}`;
+    try {
+        const dictionary = await fetchJson(url, { cache: dictHash ? "force-cache" : "no-store" });
+        if (dictionary && typeof dictionary === "object") {
+            window.pimDictionary = dictionary;
+            return true;
         }
+    } catch (err) {
+        console.warn(`Autocomplete dictionary fetch failed (${url}):`, err);
     }
 
     window.pimDictionary = null;

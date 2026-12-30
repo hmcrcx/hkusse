@@ -1,6 +1,6 @@
 # Universal Spatial Search Engine 🌍🔍
 
-**[👉 Click here to launch the app](https://hmcrcx.github.io/universal-spatial-search-engine/)**  
+**[👉 Click here to launch the app](https://hmcrcx.github.io/hkusse/)**  
 Or scan the QR code below to open it instantly on your phone:
 
 <img src="docs/assets/qrcode.png" alt="Scan to open on mobile" width="120">
