@@ -83,17 +83,44 @@ jobs:
       - name: Read previous live DB metadata from Cloudflare KV
         id: prev
         run: |
-          OLD_DB=$(npx --yes wrangler kv key get --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_name" 2>/dev/null || echo "")
-          OLD_META=$(npx --yes wrangler kv key get --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_meta" 2>/dev/null || echo "{}")
-          MIN_ROWS=$(python -c '
+          KV_BASE="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces/${KV_NAMESPACE_ID}/values"
+          AUTH_HEADER="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+
+          HTTP_NAME=$(curl -sS -o /tmp/old_db.txt -w "%{http_code}" -H "$AUTH_HEADER" "${KV_BASE}/active_db_name")
+          if [ "$HTTP_NAME" = "200" ]; then
+            OLD_DB=$(tr -d '[:space:]' < /tmp/old_db.txt)
+          elif [ "$HTTP_NAME" = "404" ]; then
+            OLD_DB=""
+          else
+            echo "ERROR: Cloudflare KV read failed for active_db_name (HTTP ${HTTP_NAME}):"
+            cat /tmp/old_db.txt
+            exit 1
+          fi
+
+          HTTP_META=$(curl -sS -o /tmp/old_meta.txt -w "%{http_code}" -H "$AUTH_HEADER" "${KV_BASE}/active_db_meta")
+          if [ "$HTTP_META" = "200" ]; then
+            OLD_META_FILE="/tmp/old_meta.txt"
+          elif [ "$HTTP_META" = "404" ]; then
+            echo "{}" > /tmp/old_meta.txt
+            OLD_META_FILE="/tmp/old_meta.txt"
+          else
+            echo "ERROR: Cloudflare KV read failed for active_db_meta (HTTP ${HTTP_META}):"
+            cat /tmp/old_meta.txt
+            exit 1
+          fi
+
+          MIN_ROWS=$(python - "$OLD_META_FILE" <<'PY'
           import json, sys
           try:
-              meta = json.loads(sys.argv[1])
+              with open(sys.argv[1], encoding="utf-8") as f:
+                  meta = json.load(f)
               prev_rows = int(meta.get("rowCount") or 0)
               print(int(prev_rows * 0.8) if prev_rows > 0 else 0)
           except Exception:
               print(0)
-          ' "$OLD_META")
+          PY
+          )
+
           echo "old_db=$OLD_DB" >> "$GITHUB_OUTPUT"
           echo "min_rows=$MIN_ROWS" >> "$GITHUB_OUTPUT"
           echo "Previous DB: ${OLD_DB:-<none>}, minimum required rows: ${MIN_ROWS}"
@@ -149,9 +176,10 @@ jobs:
 
       - name: Atomically switch Cloudflare KV to new database
         run: |
-          META_JSON=$(python -c '
+          META_JSON=$(python - "${{ steps.turso.outputs.new_db }}" <<'PY'
           import json, os, sys
-          manifest = json.load(open("work/out/database-manifest.json", encoding="utf-8"))
+          with open("work/out/database-manifest.json", encoding="utf-8") as f:
+              manifest = json.load(f)
           public_base = os.environ.get("PUBLIC_R2_BASE_URL", "").rstrip("/")
           meta = {
               "schemaVersion": manifest.get("schemaVersion", 3),
@@ -163,11 +191,19 @@ jobs:
               "autocompleteUrl": f"{public_base}/autocomplete_dict.json" if public_base else None,
           }
           print(json.dumps(meta, separators=(",", ":")))
-          ' "${{ steps.turso.outputs.new_db }}")
+          PY
+          )
 
-          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_name" "${{ steps.turso.outputs.new_db }}"
-          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_meta" "$META_JSON"
-          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_url" "${{ steps.turso.outputs.new_url }}"
+          KV_BASE="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces/${KV_NAMESPACE_ID}/values"
+          AUTH_HEADER="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+
+          curl -sf -X PUT -H "$AUTH_HEADER" -H "Content-Type: text/plain; charset=utf-8" \
+            --data-raw "${{ steps.turso.outputs.new_db }}" "${KV_BASE}/active_db_name" > /dev/null
+          curl -sf -X PUT -H "$AUTH_HEADER" -H "Content-Type: application/json; charset=utf-8" \
+            --data-raw "$META_JSON" "${KV_BASE}/active_db_meta" > /dev/null
+          curl -sf -X PUT -H "$AUTH_HEADER" -H "Content-Type: text/plain; charset=utf-8" \
+            --data-raw "${{ steps.turso.outputs.new_url }}" "${KV_BASE}/active_db_url" > /dev/null
+          echo "Updated active_db_name, active_db_meta, and active_db_url in Cloudflare KV."
 
       - name: Smoke test live Worker API
         if: env.API_BASE_URL != ''
