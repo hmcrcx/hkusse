@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+    buildSearchQueryParams,
     buildZeroResultHelpSummary,
     calculateAgeYears,
     cleanChineseNum,
@@ -139,4 +140,25 @@ test("isChinese detects CJK characters and buildZeroResultHelpSummary builds tip
     });
     assert.equal(help.usedSummary, "District: SHA TIN · Building: LE PRIME · Block: A · Floor: 10 · Flat: B");
     assert.equal(help.tips, "remove Flat · remove Floor · remove Block");
+});
+
+test("buildSearchQueryParams normalizes and omits empty filters", () => {
+    const params = buildSearchQueryParams({
+        district: " sha tin ",
+        dev: "le prime",
+        street: "",
+        freeFormat: "tower 1",
+        streetNo: "5",
+        block: "a",
+        floor: " ",
+        flat: "b"
+    });
+    assert.equal(params.get("district"), "SHA TIN");
+    assert.equal(params.get("dev"), "LE PRIME");
+    assert.equal(params.get("street"), null);
+    assert.equal(params.get("q"), "TOWER 1");
+    assert.equal(params.get("streetNo"), "5");
+    assert.equal(params.get("block"), "A");
+    assert.equal(params.get("floor"), null);
+    assert.equal(params.get("flat"), "B");
 });

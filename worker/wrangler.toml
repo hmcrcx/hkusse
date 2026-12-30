@@ -1,0 +1,27 @@
+name = "usse-prn-api"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://hmcrcx.github.io"
+ALLOW_LOCALHOST = "true"
+GITHUB_OWNER = "hmcrcx"
+GITHUB_REPO = "universal-spatial-search-engine"
+TRIGGER_KEY = "raw-csvs/_READY"
+# Optional: set to your R2 public URL for autocomplete_dict.json (e.g. https://pub-xxx.r2.dev/public/autocomplete_dict.json)
+PUBLIC_AUTOCOMPLETE_URL = ""
+# Optional: set to "addr" if build_db.py was run with --fts-scope addr
+FTS_SCOPE = "all"
+
+# Replace <YOUR_KV_NAMESPACE_ID> after running:
+#   npx wrangler kv namespace create USSE_CONFIG
+[[kv_namespaces]]
+binding = "USSE_CONFIG"
+id = "f5e023beee174ea096d78ef03a723b42"
+
+# Create this queue first with:
+#   npx wrangler queues create prn-build-trigger
+[[queues.consumers]]
+queue = "prn-build-trigger"
+max_batch_size = 5
+max_retries = 3

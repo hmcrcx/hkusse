@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+worker/node_modules/
+
+# Cloudflare Wrangler local state & cache
+.wrangler/
+worker/.wrangler/
+.dev.vars
+
+# Python bytecode & scratch artifacts
+__pycache__/
+*.pyc
+work/
+
+# Local SQLite database outputs
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+
+# Environment & secrets
+.env
+.env.*

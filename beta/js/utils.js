@@ -280,3 +280,29 @@ export function formatManifestVersion(manifest, fallbackVersion = "") {
     }
     return "";
 }
+
+/**
+ * Builds clean query parameters for the Worker `/api/search` endpoint.
+ * @param {Record<string, string | undefined>} filters
+ * @returns {URLSearchParams}
+ */
+export function buildSearchQueryParams(filters = {}) {
+    const params = new URLSearchParams();
+    const mappings = [
+        ["district", filters.district],
+        ["dev", filters.dev],
+        ["street", filters.street],
+        ["q", filters.freeFormat ?? filters.q],
+        ["streetNo", filters.streetNo],
+        ["block", filters.block],
+        ["floor", filters.floor],
+        ["flat", filters.flat]
+    ];
+
+    for (const [key, value] of mappings) {
+        const normalized = String(value || "").trim().toUpperCase();
+        if (normalized) params.set(key, normalized);
+    }
+
+    return params;
+}

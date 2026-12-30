@@ -1,4 +1,4 @@
-import { databaseIsReady, queryAddressDatabase } from "./db.js";
+import { databaseIsReady, lookupAddressByPrn } from "./db.js";
 import { updateMap } from "./map.js";
 import {
     copyText,
@@ -573,21 +573,10 @@ async function fetchLotRegister(refPrn, ctx) {
 async function executePRNSearch(val, ctx) {
     let hadError = false;
     try {
-        let row = null;
-        let isLotPrnFallback = false;
-
-        const directRows = await queryAddressDatabase("SELECT * FROM addresses WHERE PRN = ?", [val]);
+        const lookup = await lookupAddressByPrn(val, { signal: ctx.signal });
         if (ctx.isStale()) return;
-        if (directRows.length) row = directRows[0];
-
-        if (!row) {
-            const fallbackRows = await queryAddressDatabase("SELECT * FROM addresses WHERE FIRST_REFERENCE_LOT_PRN = ? LIMIT 1", [val]);
-            if (ctx.isStale()) return;
-            if (fallbackRows.length) {
-                row = fallbackRows[0];
-                isLotPrnFallback = true;
-            }
-        }
+        const row = lookup?.row || null;
+        const isLotPrnFallback = Boolean(lookup?.isLotPrnFallback);
 
         const refPrn = row && !isLotPrnFallback
             ? (row.FIRST_REFERENCE_LOT_PRN ? String(row.FIRST_REFERENCE_LOT_PRN).trim() : "")

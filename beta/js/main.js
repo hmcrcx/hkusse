@@ -103,15 +103,6 @@ async function startDatabaseInit() {
             },
             onError: (message) => {
                 showInitializationError(message);
-            },
-            onWorkerCrash: (message) => {
-                const statusEl = document.getElementById("dbStatus");
-                if (statusEl) {
-                    statusEl.className = "status";
-                    statusEl.textContent = "Database worker stopped — reload to recover";
-                    statusEl.title = message;
-                }
-                showToast("Local database worker stopped unexpectedly. Please reload the page.");
             }
         });
     } finally {

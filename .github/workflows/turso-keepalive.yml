@@ -1,0 +1,18 @@
+name: Turso Keep-Alive Ping
+
+on:
+  schedule:
+    # Runs every 5 days at 02:00 UTC to keep free-tier Turso DB warm (avoids 10-day idle archiving).
+    - cron: "0 2 */5 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    if: vars.API_BASE_URL != ''
+    steps:
+      - name: Ping PRN lookup endpoint
+        run: |
+          API="${{ vars.API_BASE_URL }}"
+          curl -sf "${API%/}/api/prn/D0735222" > /dev/null
+          echo "Ping OK."

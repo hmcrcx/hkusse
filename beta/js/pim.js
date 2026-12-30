@@ -1,4 +1,4 @@
-import { databaseIsReady, queryAddressDatabase } from "./db.js";
+import { databaseIsReady, searchAddresses } from "./db.js";
 import { copyText, showToast } from "./ui.js";
 import { buildZeroResultHelpSummary, debounce, highlightMatchSegments, isChinese } from "./utils.js";
 
@@ -230,7 +230,7 @@ function renderZeroResultBanner(warningBanner, values) {
 }
 
 /**
- * Executes a filtered PRN Finder query against the local SQLite database.
+ * Executes a filtered PRN Finder query against the Cloudflare Worker API.
  * @param {(prnCode: string) => void} onSelectPrn
  */
 export async function executePIMSearch(onSelectPrn) {
@@ -264,49 +264,6 @@ export async function executePIMSearch(onSelectPrn) {
     if (btnText) btnText.textContent = "Searching...";
     if (warningBanner) warningBanner.style.display = "none";
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    let query = "SELECT PRN, FREE_FORMAT_ADDR_ENG, FREE_FORMAT_ADDR_CHN FROM addresses WHERE 1=1";
-    const params = [];
-
-    if (district) {
-        query += isChinese(district) ? " AND AREA_DESC_CHN LIKE ?" : " AND AREA_DESC_ENG LIKE ?";
-        params.push(`%${district}%`);
-    }
-    if (dev) {
-        query += isChinese(dev) ? " AND DEV_NAME_CHN LIKE ?" : " AND DEV_NAME_ENG LIKE ?";
-        params.push(`%${dev}%`);
-    }
-    if (street) {
-        query += isChinese(street) ? " AND STREET_NAME_CHN LIKE ?" : " AND STREET_NAME_ENG LIKE ?";
-        params.push(`%${street}%`);
-    }
-    if (freeFormat) {
-        const tokens = freeFormat.split(/\s+/).filter(Boolean);
-        tokens.forEach((token) => {
-            query += isChinese(token) ? " AND FREE_FORMAT_ADDR_CHN LIKE ?" : " AND FREE_FORMAT_ADDR_ENG LIKE ?";
-            params.push(`%${token}%`);
-        });
-    }
-    if (streetNo) {
-        query += " AND HOUSE_NUM_PREFIX LIKE ?";
-        params.push(`%${streetNo}%`);
-    }
-    if (block) {
-        query += " AND BLOCK COLLATE NOCASE = ?";
-        params.push(block);
-    }
-    if (floor) {
-        query += " AND FLOOR COLLATE NOCASE = ?";
-        params.push(floor);
-    }
-    if (flat) {
-        query += " AND FLAT COLLATE NOCASE = ?";
-        params.push(flat);
-    }
-
-    query += " LIMIT 21";
-
     try {
         const tbody = document.getElementById("resultsTableBody");
         const resultsCard = document.getElementById("pimResultsCard");
@@ -314,14 +271,25 @@ export async function executePIMSearch(onSelectPrn) {
         if (!tbody || !resultsCard || !warningBanner || !summaryEl) return;
 
         tbody.innerHTML = "";
-        const results = await queryAddressDatabase(query, params);
+        const response = await searchAddresses({
+            district,
+            dev,
+            street,
+            freeFormat,
+            streetNo,
+            block,
+            floor,
+            flat
+        });
+        const results = Array.isArray(response?.results) ? response.results : [];
+        const hasMore = Boolean(response?.hasMore) || results.length > 20;
         const displayCount = Math.min(results.length, 20);
 
         summaryEl.textContent = results.length > 0
-            ? `${displayCount} shown${results.length > 20 ? " of 20+" : ""}`
+            ? `${displayCount} shown${hasMore ? " of 20+" : ""}`
             : "No matches";
 
-        if (results.length > 20) {
+        if (hasMore) {
             warningBanner.className = "warning-red";
             warningBanner.textContent = "⚠️ Showing the first 20 matches. Add Block, Floor or Flat to narrow the result set.";
             warningBanner.style.display = "block";
@@ -388,7 +356,7 @@ export async function executePIMSearch(onSelectPrn) {
         resultsCard.style.display = "block";
     } catch (err) {
         console.error("PIM search error:", err);
-        showToast("An error occurred while searching the database.");
+        showToast(err?.status === 400 ? err.message : "An error occurred while searching the database.");
     } finally {
         pimSearchInFlight = false;
         if (btn) btn.disabled = false;

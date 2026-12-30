@@ -1,0 +1,188 @@
+name: Rebuild PRN Database (Turso)
+
+on:
+  repository_dispatch:
+    types: [prn-csv-ready]
+  workflow_dispatch:
+    inputs:
+      fts_scope:
+        description: "FTS5 trigram scope ('all' or 'addr')"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - addr
+
+concurrency:
+  group: prn-db-rebuild
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild-and-swap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
+      TURSO_GROUP_NAME: ${{ secrets.TURSO_GROUP_NAME }}
+      API_BASE_URL: ${{ vars.API_BASE_URL }}
+      PUBLIC_R2_BASE_URL: ${{ vars.PUBLIC_R2_BASE_URL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Turso CLI
+        run: |
+          curl -sSfL https://get.tur.so/install.sh | bash
+          echo "$HOME/.turso" >> "$GITHUB_PATH"
+
+      - name: Download CSV files from R2
+        run: |
+          mkdir -p work/csvs work/out
+          R2_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 cp "s3://${R2_BUCKET_NAME}/raw-csvs/" work/csvs/ \
+            --recursive \
+            --exclude "*" \
+            --include "*.csv" \
+            --include "*.CSV" \
+            --endpoint-url "$R2_ENDPOINT"
+          ls -lh work/csvs/
+          CSV_COUNT=$(find work/csvs -maxdepth 1 -type f -iname "*.csv" | wc -l)
+          if [ "$CSV_COUNT" -lt 1 ]; then
+            echo "ERROR: No CSV files found in R2 raw-csvs/."
+            exit 1
+          fi
+          TOTAL_BYTES=$(du -sb work/csvs | cut -f1)
+          echo "Downloaded ${CSV_COUNT} CSV file(s), total ${TOTAL_BYTES} bytes."
+          if [ "$TOTAL_BYTES" -lt 50000000 ]; then
+            echo "ERROR: Total CSV size (${TOTAL_BYTES} bytes) looks unexpectedly small; aborting."
+            exit 1
+          fi
+
+      - name: Read previous live DB metadata from Cloudflare KV
+        id: prev
+        run: |
+          OLD_DB=$(npx --yes wrangler kv key get --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_name" 2>/dev/null || echo "")
+          OLD_META=$(npx --yes wrangler kv key get --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_meta" 2>/dev/null || echo "{}")
+          MIN_ROWS=$(python -c '
+          import json, sys
+          try:
+              meta = json.loads(sys.argv[1])
+              prev_rows = int(meta.get("rowCount") or 0)
+              print(int(prev_rows * 0.8) if prev_rows > 0 else 0)
+          except Exception:
+              print(0)
+          ' "$OLD_META")
+          echo "old_db=$OLD_DB" >> "$GITHUB_OUTPUT"
+          echo "min_rows=$MIN_ROWS" >> "$GITHUB_OUTPUT"
+          echo "Previous DB: ${OLD_DB:-<none>}, minimum required rows: ${MIN_ROWS}"
+
+      - name: Build indexed SQLite DB and autocomplete dictionary
+        id: build
+        run: |
+          FTS_SCOPE="${{ inputs.fts_scope || 'all' }}"
+          python scripts/build_db.py \
+            --input-dir work/csvs \
+            --output-dir work/out \
+            --fts-scope "$FTS_SCOPE" \
+            --min-rows "${{ steps.prev.outputs.min_rows }}"
+          rm -rf work/csvs
+          ls -lh work/out/
+          DB_BYTES=$(stat -c%s work/out/PRN_Data.db)
+          MAX_BYTES=$((2 * 1024 * 1024 * 1024))
+          if [ "$DB_BYTES" -ge "$MAX_BYTES" ]; then
+            echo "ERROR: PRN_Data.db (${DB_BYTES} bytes) exceeds Turso 2 GiB --from-file cap."
+            echo "Re-run manually with fts_scope=addr."
+            exit 1
+          fi
+
+      - name: Import new database into Turso
+        id: turso
+        run: |
+          NEW_DB="prn-$(date -u +%Y%m%d-%H%M%S)"
+          echo "Importing ${NEW_DB} into Turso group ${TURSO_GROUP_NAME}..."
+          turso db create "$NEW_DB" --group "$TURSO_GROUP_NAME" --from-file work/out/PRN_Data.db
+          NEW_URL=$(turso db show "$NEW_DB" --url)
+          LIVE_COUNT=$(turso db shell "$NEW_DB" "SELECT COUNT(*) FROM addresses;" | tail -n 1 | tr -d '[:space:]')
+          EXPECTED_COUNT=$(python -c 'import json; print(json.load(open("work/out/database-manifest.json"))["rowCount"])')
+          echo "Live count: ${LIVE_COUNT} | Expected count: ${EXPECTED_COUNT}"
+          if [ "$LIVE_COUNT" != "$EXPECTED_COUNT" ]; then
+            echo "ERROR: Row count mismatch after Turso import; destroying ${NEW_DB}."
+            turso db destroy --yes "$NEW_DB" || true
+            exit 1
+          fi
+          echo "new_db=$NEW_DB" >> "$GITHUB_OUTPUT"
+          echo "new_url=$NEW_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload autocomplete dictionary & manifest to R2 public prefix
+        run: |
+          R2_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 cp work/out/autocomplete_dict.json "s3://${R2_BUCKET_NAME}/public/autocomplete_dict.json" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=31536000, immutable" \
+            --endpoint-url "$R2_ENDPOINT"
+          aws s3 cp work/out/database-manifest.json "s3://${R2_BUCKET_NAME}/public/database-manifest.json" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "no-store" \
+            --endpoint-url "$R2_ENDPOINT"
+
+      - name: Atomically switch Cloudflare KV to new database
+        run: |
+          META_JSON=$(python -c '
+          import json, os, sys
+          manifest = json.load(open("work/out/database-manifest.json", encoding="utf-8"))
+          public_base = os.environ.get("PUBLIC_R2_BASE_URL", "").rstrip("/")
+          meta = {
+              "schemaVersion": manifest.get("schemaVersion", 3),
+              "builtAtUtc": manifest["builtAtUtc"],
+              "rowCount": manifest["rowCount"],
+              "version": sys.argv[1],
+              "ftsScope": manifest.get("ftsScope", "all"),
+              "autocompleteSha256": manifest["autocomplete"]["sha256"],
+              "autocompleteUrl": f"{public_base}/autocomplete_dict.json" if public_base else None,
+          }
+          print(json.dumps(meta, separators=(",", ":")))
+          ' "${{ steps.turso.outputs.new_db }}")
+
+          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_name" "${{ steps.turso.outputs.new_db }}"
+          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_meta" "$META_JSON"
+          npx --yes wrangler kv key put --remote --namespace-id "$KV_NAMESPACE_ID" "active_db_url" "${{ steps.turso.outputs.new_url }}"
+
+      - name: Smoke test live Worker API
+        if: env.API_BASE_URL != ''
+        run: |
+          echo "Checking ${API_BASE_URL}/api/meta..."
+          curl -sf "${API_BASE_URL%/}/api/meta" | tee /tmp/meta.json
+          echo ""
+
+      - name: Destroy previous Turso DB and clear _READY marker
+        run: |
+          OLD_DB="${{ steps.prev.outputs.old_db }}"
+          NEW_DB="${{ steps.turso.outputs.new_db }}"
+          if [ -n "$OLD_DB" ] && [ "$OLD_DB" != "$NEW_DB" ]; then
+            echo "Destroying old database: ${OLD_DB}"
+            turso db destroy --yes "$OLD_DB" || echo "Warning: could not destroy ${OLD_DB}; clean up manually."
+          fi
+          R2_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 rm "s3://${R2_BUCKET_NAME}/raw-csvs/_READY" --endpoint-url "$R2_ENDPOINT" || true
