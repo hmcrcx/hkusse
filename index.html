@@ -722,7 +722,7 @@
 
 <script>
     const dummyNumbers = ["1111", "2222", "3333", "4444", "5555", "6666", "7777", "8888", "9999"];
-    let SQL, activeDB = null, localStore;
+    let apiReady = false;
     
     // Base Map Config
     proj4.defs("EPSG:2326", "+proj=tmerc +lat_0=22.31213333333334 +lon_0=114.1785555555556 +k=1 +x_0=836694.05 +y_0=819069.8 +ellps=intl +towgs84=-162.619,-276.959,-161.764,0.067753,-2.24365,-1.15883,-1.09425 +units=m +no_defs");
@@ -809,511 +809,94 @@
         if (status) status.textContent = text;
     }
 
-    const DB_STORAGE_NAME = "PRN_App_Storage";
-    const DB_STORE_NAME = "files";
-    const DB_CACHE_ID = "masterDB";
-    const DB_MANIFEST_URL = "database-manifest.json";
-    const AUTOCOMPLETE_URL = "autocomplete_dict.json";
-    const DB_R2_URL = "https://pub-7de3fa8b78e54f57a851057cf025b57c.r2.dev/PRN_Data.db.gz";
-
-    const MOBILE_BETA_META_KEY = "usseMobileBetaDbVersion";
-    const MOBILE_BETA_WORKER_URL = "sqlite-mobile-worker.js";
-    let mobileSQLiteWorker = null;
-    let mobileSQLiteReady = false;
-
-    function loadDesktopSqlJs() {
-        return new Promise((resolve, reject) => {
-            if (typeof initSqlJs === "function") {
-                resolve();
-                return;
-            }
-            const script = document.createElement("script");
-            script.src = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js";
-            script.onload = () => resolve();
-            script.onerror = () => reject(new Error("SQLite engine failed to load."));
-            document.head.appendChild(script);
-        });
-    }
-    let mobileSQLiteRequestId = 0;
-    const mobileSQLitePending = new Map();
-
-    function databaseIsReady() {
-        return mobileSQLiteReady || !!activeDB;
-    }
-
-    function mobileWorkerCall(type, payload = {}) {
-        return new Promise((resolve, reject) => {
-            if (!mobileSQLiteWorker) {
-                reject(new Error("Mobile SQLite worker is not initialized."));
-                return;
-            }
-            const id = ++mobileSQLiteRequestId;
-            mobileSQLitePending.set(id, { resolve, reject });
-            mobileSQLiteWorker.postMessage({ id, type, ...payload });
-        });
-    }
-
-    function setupMobileSQLiteWorker() {
-        return new Promise((resolve, reject) => {
-            try {
-                const worker = new Worker(MOBILE_BETA_WORKER_URL, { type: "module" });
-                mobileSQLiteWorker = worker;
-                worker.onmessage = (event) => {
-                    const msg = event.data || {};
-                    if (msg.type === "progress") {
-                        updateLoadingProgress(Number(msg.percent) || 0, msg.text || "Loading mobile database...");
-                        return;
-                    }
-                    if (msg.type === "fatal") {
-                        const pending = mobileSQLitePending.get(msg.id);
-                        if (pending) {
-                            mobileSQLitePending.delete(msg.id);
-                            pending.reject(new Error(msg.error || "Mobile SQLite worker failed."));
-                        }
-                        return;
-                    }
-                    if (!msg.id) return;
-                    const pending = mobileSQLitePending.get(msg.id);
-                    if (!pending) return;
-                    mobileSQLitePending.delete(msg.id);
-                    if (msg.ok) pending.resolve(msg.result);
-                    else pending.reject(new Error(msg.error || "Mobile SQLite operation failed."));
-                };
-                worker.onerror = (event) => {
-                    const message = event?.message || "Mobile SQLite worker crashed.";
-                    for (const { reject: rejectPending } of mobileSQLitePending.values()) rejectPending(new Error(message));
-                    mobileSQLitePending.clear();
-                    reject(new Error(message));
-                };
-                resolve(worker);
-            } catch (err) {
-                reject(err);
-            }
-        });
-    }
-
-    async function initializeMobileSQLite(manifest) {
-        updateLoadingProgress(20, "Starting OPFS SQLite engine...");
-        await setupMobileSQLiteWorker();
-
-        const version = manifest?.database?.sha256 || "";
-        const expectedRawBytes = Number(manifest?.database?.rawBytes) || 0;
-        const rowCount = Number(manifest?.rowCount) || 0;
-        const cachedVersion = localStorage.getItem(MOBILE_BETA_META_KEY) || "";
-
-        const result = await mobileWorkerCall("open", {
-            dbUrl: DB_R2_URL,
-            dbPath: "/PRN_Data.db",
-            expectedRawBytes,
-            expectedRowCount: rowCount,
-            expectedVersion: version,
-            cachedVersion
-        });
-
-        mobileSQLiteReady = true;
-        if (version) localStorage.setItem(MOBILE_BETA_META_KEY, version);
-
-        const records = rowCount ? ` · ${rowCount.toLocaleString()} records` : "";
-        const fromCache = result?.fromCache === true;
-        const versionText = result?.version ? ` [DB ver.: ${String(result.version).slice(0, 8)}]` : "";
-        document.getElementById("dbStatus").className = "status success";
-        document.getElementById("dbStatus").textContent = fromCache
-            ? `⚡ Ready · OPFS local database${versionText}${records}`
-            : `⚡ Ready · OPFS database cached${versionText}${records}`;
-
-        updateLoadingProgress(100, "System Ready!");
-        return result;
-    }
-
-    async function queryAddressDatabase(sql, params = []) {
-        if (mobileSQLiteReady) {
-            return await mobileWorkerCall("query", { sql, params });
-        }
-
-        if (!activeDB) throw new Error("Database is not ready.");
-        const stmt = activeDB.prepare(sql);
-        try {
-            stmt.bind(params);
-            const rows = [];
-            while (stmt.step()) rows.push(stmt.getAsObject());
-            return rows;
-        } finally {
-            stmt.free();
-        }
-    }
+    const API_BASE_URL = "https://usse-prn-api.hmc-95b.workers.dev";
+    const LOCAL_AUTOCOMPLETE_URL = "autocomplete_dict.json";
 
     let currentManifest = null;
     let dbInitStarted = false;
     let autocompleteInitialized = false;
     let pimEnterInitialized = false;
 
-    function ensureFilesStore(db) {
-        if (!db.objectStoreNames.contains(DB_STORE_NAME)) {
-            db.createObjectStore(DB_STORE_NAME, { keyPath: "id" });
-        }
+    function databaseIsReady() {
+        return apiReady;
     }
 
-    function openLocalDatabase() {
-        return new Promise((resolve, reject) => {
-            const req = indexedDB.open(DB_STORAGE_NAME);
-
-            req.onupgradeneeded = function(e) {
-                ensureFilesStore(e.target.result);
-            };
-
-            req.onsuccess = () => {
-                const db = req.result;
-                db.onversionchange = () => db.close();
-
-                if (db.objectStoreNames.contains(DB_STORE_NAME)) {
-                    resolve(db);
-                    return;
-                }
-
-                const nextVersion = db.version + 1;
-                db.close();
-                const upgradeReq = indexedDB.open(DB_STORAGE_NAME, nextVersion);
-
-                upgradeReq.onupgradeneeded = function(e) {
-                    ensureFilesStore(e.target.result);
-                };
-                upgradeReq.onsuccess = () => {
-                    const upgradedDb = upgradeReq.result;
-                    upgradedDb.onversionchange = () => upgradedDb.close();
-                    resolve(upgradedDb);
-                };
-                upgradeReq.onerror = () => reject(upgradeReq.error || new Error("IndexedDB migration failed."));
-                upgradeReq.onblocked = () => reject(new Error("IndexedDB migration is blocked by another tab or browser process."));
-            };
-
-            req.onerror = () => reject(req.error || new Error("IndexedDB could not be opened."));
-            req.onblocked = () => reject(new Error("IndexedDB is blocked by another tab or browser process."));
+    async function fetchApiJson(url, { cache = "no-store" } = {}) {
+        const response = await fetch(url, {
+            cache,
+            headers: { "Accept": "application/json" }
         });
-    }
-
-    async function fetchDatabaseManifest() {
+        let body = null;
         try {
-            const response = await fetch(DB_MANIFEST_URL, {
-                cache: "no-store",
-                headers: { "Accept": "application/json" }
-            });
-            if (!response.ok) throw new Error(`Manifest HTTP ${response.status}`);
-            const manifest = await response.json();
-
-            if (!manifest || !manifest.database || !manifest.database.file) {
-                throw new Error("database-manifest.json is missing required database metadata.");
-            }
-
-            return manifest;
-        } catch (err) {
-            console.warn("Database manifest unavailable; continuing with cache/R2 fallback.", err);
-            return null;
+            body = await response.json();
+        } catch (_) {
+            body = null;
         }
-    }
-
-    async function fetchAutocompleteDictionary(manifest) {
-        try {
-            let dictUrl = AUTOCOMPLETE_URL;
-            const dictHash = manifest?.autocomplete?.sha256;
-            if (dictHash) dictUrl += `?v=${encodeURIComponent(dictHash)}`;
-
-            const response = await fetch(dictUrl, {
-                cache: "force-cache",
-                headers: { "Accept": "application/json" }
-            });
-            if (!response.ok) throw new Error(`Autocomplete dictionary HTTP ${response.status}`);
-
-            const dictionary = await response.json();
-            if (!dictionary || typeof dictionary !== "object") {
-                throw new Error("Autocomplete dictionary is not a JSON object.");
-            }
-
-            window.pimDictionary = dictionary;
-            return true;
-        } catch (err) {
-            console.warn("Autocomplete dictionary unavailable.", err);
-            window.pimDictionary = null;
-            return false;
-        }
-    }
-
-    function readCachedDatabase() {
-        return new Promise((resolve, reject) => {
-            if (!localStore) {
-                resolve(null);
-                return;
-            }
-
-            let tx;
-            try {
-                tx = localStore.transaction([DB_STORE_NAME], "readonly");
-            } catch (err) {
-                reject(err);
-                return;
-            }
-
-            const req = tx.objectStore(DB_STORE_NAME).get(DB_CACHE_ID);
-            req.onsuccess = () => resolve(req.result || null);
-            req.onerror = () => reject(req.error || new Error("Unable to read the local database cache."));
-        });
-    }
-
-    function deleteCachedDatabase() {
-        return new Promise((resolve) => {
-            if (!localStore) {
-                resolve();
-                return;
-            }
-
-            try {
-                const tx = localStore.transaction([DB_STORE_NAME], "readwrite");
-                tx.objectStore(DB_STORE_NAME).delete(DB_CACHE_ID);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => resolve();
-                tx.onabort = () => resolve();
-            } catch (err) {
-                resolve();
-            }
-        });
-    }
-
-    function saveCachedDatabase(binary, cacheVersion) {
-        return new Promise((resolve, reject) => {
-            if (!localStore) {
-                resolve(false);
-                return;
-            }
-
-            let tx;
-            try {
-                tx = localStore.transaction([DB_STORE_NAME], "readwrite");
-                tx.objectStore(DB_STORE_NAME).put({
-                    id: DB_CACHE_ID,
-                    data: binary.buffer,
-                    version: cacheVersion || null,
-                    rawBytes: binary.byteLength,
-                    cachedAtUtc: new Date().toISOString()
-                });
-
-                tx.oncomplete = () => resolve(true);
-                tx.onerror = () => reject(tx.error || new Error("Local database cache write failed."));
-                tx.onabort = () => reject(tx.error || new Error("Local database cache write was aborted."));
-            } catch (err) {
-                reject(err);
-            }
-        });
-    }
-
-    function getExpectedRawBytes(manifest) {
-        const value = Number(manifest?.database?.rawBytes);
-        return Number.isFinite(value) && value > 0 ? value : null;
-    }
-
-    function getManifestVersion(manifest) {
-        return manifest?.database?.sha256 || null;
-    }
-
-    function isCacheUsable(cached, manifest) {
-        if (!cached || !cached.data) return false;
-
-        const expectedBytes = getExpectedRawBytes(manifest);
-        const cachedBytes = Number(cached.rawBytes || (cached.data.byteLength ?? cached.data.length) || 0);
-
-        if (manifest) {
-            const expectedVersion = getManifestVersion(manifest);
-            if (expectedVersion && cached.version && cached.version !== expectedVersion) return false;
-
-            if (expectedVersion && !cached.version) {
-                return false;
-            }
-
-            if (expectedBytes && cachedBytes !== expectedBytes) return false;
-        }
-
-        return cachedBytes > 0;
-    }
-
-    function normalizeBinary(data) {
-        if (data instanceof Uint8Array) return data;
-        if (data instanceof ArrayBuffer) return new Uint8Array(data);
-        if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        throw new Error("Cached database payload is not a valid binary buffer.");
-    }
-
-    async function decodeDatabasePayload(response, manifest) {
-        const payload = new Uint8Array(await response.arrayBuffer());
-        if (!payload.length) throw new Error("Cloudflare returned an empty database payload.");
-
-        const isGzip = payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b;
-
-        const expectedCompressedSha = manifest?.database?.sha256;
-        const expectedCompressedBytes = Number(manifest?.database?.compressedBytes);
-        if (isGzip) {
-            if (Number.isFinite(expectedCompressedBytes) && expectedCompressedBytes > 0 && payload.byteLength !== expectedCompressedBytes) {
-                throw new Error(`Database compressed-size mismatch: expected ${expectedCompressedBytes.toLocaleString()} bytes, received ${payload.byteLength.toLocaleString()} bytes.`);
-            }
-            if (expectedCompressedSha && window.crypto?.subtle) {
-                const digest = await crypto.subtle.digest("SHA-256", payload);
-                const actualCompressedSha = Array.from(new Uint8Array(digest))
-                    .map(b => b.toString(16).padStart(2, "0"))
-                    .join("");
-                if (actualCompressedSha.toLowerCase() !== String(expectedCompressedSha).toLowerCase()) {
-                    throw new Error(`Database SHA-256 mismatch: expected ${expectedCompressedSha}, received ${actualCompressedSha}.`);
-                }
-            }
-        }
-
-        let binary;
-        if (isGzip) {
-            if (typeof DecompressionStream === "undefined") {
-                throw new Error("This browser does not support gzip decompression required for the database.");
-            }
-
-            try {
-                const ds = new DecompressionStream("gzip");
-                const stream = new Response(payload).body.pipeThrough(ds);
-                binary = new Uint8Array(await new Response(stream).arrayBuffer());
-            } catch (err) {
-                throw new Error(`Database gzip decompression failed: ${err.message || err}`);
-            }
-        } else {
-            binary = payload;
-        }
-
-        const expectedBytes = getExpectedRawBytes(manifest);
-        if (expectedBytes && binary.byteLength !== expectedBytes) {
-            throw new Error(`Database size mismatch: expected ${expectedBytes.toLocaleString()} bytes, received ${binary.byteLength.toLocaleString()} bytes.`);
-        }
-
-        const expectedRawSha = manifest?.database?.rawSha256;
-        if (expectedRawSha && window.crypto?.subtle) {
-            const digest = await crypto.subtle.digest("SHA-256", binary);
-            const actualRawSha = Array.from(new Uint8Array(digest))
-                .map(b => b.toString(16).padStart(2, "0"))
-                .join("");
-            if (actualRawSha.toLowerCase() !== String(expectedRawSha).toLowerCase()) {
-                throw new Error(`Database raw SHA-256 mismatch: expected ${expectedRawSha}, received ${actualRawSha}.`);
-            }
-        }
-
-        return binary;
-    }
-
-    async function downloadAndCachePayload(manifest) {
-        updateLoadingProgress(30, "Downloading database from Cloudflare...");
-
-        const response = await fetch(DB_R2_URL, {
-            cache: "no-store"
-        });
-
         if (!response.ok) {
-            throw new Error(`Database download failed with HTTP ${response.status}.`);
+            const err = new Error(body?.error || `Request failed with HTTP ${response.status}.`);
+            err.status = response.status;
+            throw err;
         }
-
-        updateLoadingProgress(60, "Decompressing database...");
-        const finalBinary = await decodeDatabasePayload(response, manifest);
-
-        const cacheVersion = getManifestVersion(manifest) || `r2:${DB_R2_URL}`;
-        updateLoadingProgress(85, "Caching database to local storage...");
-
-        let cacheSaved = false;
-        try {
-            cacheSaved = await saveCachedDatabase(finalBinary, cacheVersion);
-        } catch (cacheErr) {
-            console.warn("Database cache write failed; continuing in memory.", cacheErr);
-        }
-
-        return { binary: finalBinary, fromCache: false, cacheSaved, version: cacheVersion };
+        return body;
     }
 
-    async function loadDatabaseFromCacheOrNetwork(manifest) {
-        let cached = null;
+    async function fetchAutocompleteDictionary(meta) {
+        const dictHash = meta?.autocompleteSha256 || meta?.autocomplete?.sha256 || "";
+        const query = dictHash ? `?v=${encodeURIComponent(dictHash)}` : "";
+        const candidates = [];
+        if (meta?.autocompleteUrl) candidates.push(`${meta.autocompleteUrl}${query}`);
+        candidates.push(`${LOCAL_AUTOCOMPLETE_URL}${query}`);
 
-        try {
-            cached = await readCachedDatabase();
-        } catch (cacheErr) {
-            console.warn("Local cache read failed; attempting network.", cacheErr);
-        }
-
-        if (isCacheUsable(cached, manifest)) {
+        for (const url of candidates) {
             try {
-                updateLoadingProgress(50, "Loading database from local cache...");
-                const cachedVersion = cached.version || getManifestVersion(manifest) || "";
-                if (!cached.version && manifest && cachedVersion) {
-                    localStorage.setItem("cachedDbVersion", cachedVersion);
+                const dictionary = await fetchApiJson(url, { cache: dictHash ? "force-cache" : "no-store" });
+                if (dictionary && typeof dictionary === "object") {
+                    window.pimDictionary = dictionary;
+                    return true;
                 }
-                return { binary: normalizeBinary(cached.data), fromCache: true, cacheSaved: true, version: cachedVersion };
-            } catch (cacheErr) {
-                console.warn("Cached database payload is unusable; rebuilding cache.", cacheErr);
-                await deleteCachedDatabase();
-            }
-        }
-
-        return await downloadAndCachePayload(manifest);
-    }
-
-    function loadDatabaseIntoMemory(uInt8Array, dbVersion, cacheInfo) {
-        updateLoadingProgress(90, "Initializing Spatial Engine...");
-
-        setTimeout(() => {
-            try {
-                activeDB = new SQL.Database(uInt8Array);
-
-                let formattedVersion = currentManifest?.builtAtUtc || "";
-                if (formattedVersion) {
-                    const dateMatch = String(formattedVersion).match(/^(\d{4})-(\d{2})-(\d{2})/);
-                    if (dateMatch) formattedVersion = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
-                } else if (dbVersion && dbVersion !== "fallback_trigger") {
-                    const match = String(dbVersion).match(/^(\d{4})(\d{2})(\d{2})/);
-                    if (match) formattedVersion = `${match[1]}-${match[2]}-${match[3]}`;
-                    else formattedVersion = "";
-                }
-
-                let versionDisplay = (formattedVersion && formattedVersion !== "fallback_trigger")
-                    ? ` [DB ver.: ${formattedVersion}]`
-                    : "";
-
-                updateLoadingProgress(100, `System Ready!${versionDisplay}`);
-                document.getElementById("dbStatus").className = "status success";
-
-                document.getElementById("unifiedSearchInput").disabled = false;
-                document.getElementById("unifiedSearchBtn").disabled = false;
-                document.querySelectorAll(".pim-input").forEach(el => el.disabled = false);
-                document.getElementById("pimSearchBtn").disabled = false;
-
-                if (!autocompleteInitialized && window.pimDictionary) {
-                    setupAutocomplete();
-                    autocompleteInitialized = true;
-                }
-                if (!pimEnterInitialized) {
-                    setupEnterToSearchPIM();
-                    pimEnterInitialized = true;
-                }
-
-                const statusEl = document.getElementById("dbStatus");
-                const recordNote = Number.isFinite(Number(currentManifest?.rowCount))
-                    ? ` · ${Number(currentManifest.rowCount).toLocaleString()} records`
-                    : "";
-                if (cacheInfo && cacheInfo.fromCache) {
-                    statusEl.textContent = `⚡ Ready · Local cache${versionDisplay}${recordNote}`;
-                } else if (cacheInfo && cacheInfo.cacheSaved === false) {
-                    statusEl.textContent = `⚡ Ready · Session only${versionDisplay}${recordNote}`;
-                } else {
-                    statusEl.textContent = `⚡ Ready · Cached locally${versionDisplay}${recordNote}`;
-                }
-
-                setTimeout(() => {
-                    const overlay = document.getElementById("loadingOverlay");
-                    overlay.style.opacity = "0";
-                    setTimeout(() => overlay.style.display = "none", 500);
-                }, 300);
-
             } catch (err) {
-                console.error("SQLite initialization failed:", err);
-                activeDB = null;
-                showInitializationError(`SQLite could not open the database: ${err.message || err}`);
+                console.warn(`Autocomplete dictionary fetch failed (${url}):`, err);
             }
-        }, 0);
+        }
+        window.pimDictionary = null;
+        return false;
+    }
+
+    async function lookupAddressByPrn(prn) {
+        if (!apiReady) throw new Error("Database API is not ready.");
+        const url = `${API_BASE_URL}/api/prn/${encodeURIComponent(String(prn || "").trim().toUpperCase())}`;
+        return await fetchApiJson(url, { cache: "default" });
+    }
+
+    async function searchAddresses(filters) {
+        if (!apiReady) throw new Error("Database API is not ready.");
+        const params = new URLSearchParams();
+        const mappings = [
+            ["district", filters.district],
+            ["dev", filters.dev],
+            ["street", filters.street],
+            ["q", filters.freeFormat],
+            ["streetNo", filters.streetNo],
+            ["block", filters.block],
+            ["floor", filters.floor],
+            ["flat", filters.flat]
+        ];
+        mappings.forEach(([key, value]) => {
+            const normalized = String(value || "").trim().toUpperCase();
+            if (normalized) params.set(key, normalized);
+        });
+        return await fetchApiJson(`${API_BASE_URL}/api/search?${params.toString()}`, { cache: "default" });
+    }
+
+    function formatManifestVersion(meta) {
+        const builtAt = meta?.builtAtUtc;
+        if (builtAt) {
+            const m = String(builtAt).match(/^(\d{4})-(\d{2})-(\d{2})/);
+            if (m) return ` [DB ver.: ${m[1]}-${m[2]}-${m[3]}]`;
+        }
+        const ver = meta?.version || meta?.database?.sha256 || "";
+        if (ver) return ` [DB ver.: ${String(ver).slice(0, 8)}]`;
+        return "";
     }
 
     function showInitializationError(message) {
@@ -1332,69 +915,56 @@
         dbInitStarted = true;
 
         try {
-            updateLoadingProgress(10, "Loading database configuration...");
+            updateLoadingProgress(25, "Connecting to online PRN API...");
+            const meta = await fetchApiJson(`${API_BASE_URL}/api/meta`, { cache: "no-store" });
+            currentManifest = meta;
 
-            const manifestPromise = fetchDatabaseManifest();
-            const manifest = await manifestPromise;
-            currentManifest = manifest;
+            updateLoadingProgress(70, "Loading autocomplete dictionary...");
+            await fetchAutocompleteDictionary(meta);
 
-            const dictPromise = fetchAutocompleteDictionary(manifest);
+            apiReady = true;
 
-            // Attempt to load the highly efficient OPFS worker for ALL devices
-            try {
-                await Promise.all([dictPromise, initializeMobileSQLite(manifest)]);
-                document.getElementById("unifiedSearchInput").disabled = false;
-                document.getElementById("unifiedSearchBtn").disabled = false;
-                document.querySelectorAll(".pim-input").forEach(el => el.disabled = false);
-                document.getElementById("pimSearchBtn").disabled = false;
-                if (!autocompleteInitialized && window.pimDictionary) {
-                    setupAutocomplete();
-                    autocompleteInitialized = true;
-                }
-                if (!pimEnterInitialized) {
-                    setupEnterToSearchPIM();
-                    pimEnterInitialized = true;
-                }
-                setTimeout(() => {
-                    const overlay = document.getElementById("loadingOverlay");
-                    overlay.style.opacity = "0";
-                    setTimeout(() => overlay.style.display = "none", 500);
-                }, 300);
-                return; // OPFS worker loaded successfully
-            } catch (workerErr) {
-                console.warn("OPFS worker unavailable or failed. Falling back to in-memory SQLite:", workerErr);
-                mobileSQLiteReady = false; 
+            const versionDisplay = formatManifestVersion(meta);
+            const rowCount = Number(meta?.rowCount);
+            const recordNote = Number.isFinite(rowCount) && rowCount > 0
+                ? ` · ${rowCount.toLocaleString()} records`
+                : "";
+
+            updateLoadingProgress(100, `System Ready!${versionDisplay}`);
+            const statusEl = document.getElementById("dbStatus");
+            if (statusEl) {
+                statusEl.className = "status success";
+                statusEl.textContent = `⚡ Ready · Online API${versionDisplay}${recordNote}`;
             }
 
-            // Fallback to legacy standard sql.js initialization for unsupported browsers
-            updateLoadingProgress(10, "Loading SQLite Engine...");
-            await loadDesktopSqlJs();
-            SQL = await initSqlJs({
-                locateFile: filename => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${filename}`
-            });
+            document.getElementById("unifiedSearchInput").disabled = false;
+            document.getElementById("unifiedSearchBtn").disabled = false;
+            document.querySelectorAll(".pim-input").forEach(el => el.disabled = false);
+            document.getElementById("pimSearchBtn").disabled = false;
 
-            const [dbResult] = await Promise.all([
-                loadDatabaseFromCacheOrNetwork(manifest),
-                dictPromise
-            ]);
+            if (!autocompleteInitialized && window.pimDictionary) {
+                setupAutocomplete();
+                autocompleteInitialized = true;
+            }
+            if (!pimEnterInitialized) {
+                setupEnterToSearchPIM();
+                pimEnterInitialized = true;
+            }
 
-            const cacheVersion = getManifestVersion(manifest) || dbResult.version || "";
-            loadDatabaseIntoMemory(dbResult.binary, cacheVersion, dbResult);
+            setTimeout(() => {
+                const overlay = document.getElementById("loadingOverlay");
+                if (!overlay) return;
+                overlay.style.opacity = "0";
+                setTimeout(() => { overlay.style.display = "none"; }, 500);
+            }, 300);
         } catch (err) {
+            apiReady = false;
+            currentManifest = null;
             showInitializationError(`Startup failed: ${err.message || err}`);
         }
     }
 
-    openLocalDatabase()
-        .then(db => {
-            localStore = db;
-            initializeApplication();
-        })
-        .catch(async err => {
-            console.warn("IndexedDB is unavailable; running without persistent cache.", err);
-            localStore = null;
-            initializeApplication();
-        });
+    initializeApplication();
 
     // ==========================================
     // PIM: FUZZY AUTOCOMPLETE (FUSE.JS)
@@ -1533,7 +1103,7 @@
         document.getElementById('inpDistrict').focus();
     }
 
-    function executePIMSearch() {
+    async function executePIMSearch() {
         if (!databaseIsReady()) return;
         if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); // Dismiss Keyboard
 
@@ -1558,100 +1128,76 @@
         btn.disabled = true; spinner.style.display = 'inline-block'; btnText.textContent = 'Searching...';
         document.getElementById('resultsWarning').style.display = 'none';
 
-        setTimeout(async () => {
-            let query = "SELECT PRN, FREE_FORMAT_ADDR_ENG, FREE_FORMAT_ADDR_CHN FROM addresses WHERE 1=1";
-            let params = [];
+        try {
+            const tbody = document.getElementById('resultsTableBody'); tbody.innerHTML = "";
+            const response = await searchAddresses({ district, dev, street, freeFormat, streetNo, block, floor, flat });
+            const results = Array.isArray(response?.results) ? response.results : [];
+            const hasMore = Boolean(response?.hasMore) || results.length > 20;
 
-            if (district) { query += isChinese(district) ? " AND AREA_DESC_CHN LIKE ?" : " AND AREA_DESC_ENG LIKE ?"; params.push(`%${district}%`); }
-            if (dev) { query += isChinese(dev) ? " AND DEV_NAME_CHN LIKE ?" : " AND DEV_NAME_ENG LIKE ?"; params.push(`%${dev}%`); }
-            if (street) { query += isChinese(street) ? " AND STREET_NAME_CHN LIKE ?" : " AND STREET_NAME_ENG LIKE ?"; params.push(`%${street}%`); }
-            
-            // Dynamic Tokenization for Free Format
-            if (freeFormat) {
-                let tokens = freeFormat.split(/\s+/).filter(Boolean);
-                tokens.forEach(token => {
-                    if (isChinese(token)) {
-                        query += " AND FREE_FORMAT_ADDR_CHN LIKE ?";
-                    } else {
-                        query += " AND FREE_FORMAT_ADDR_ENG LIKE ?";
-                    }
-                    params.push(`%${token}%`);
-                });
+            let displayCount = Math.min(results.length, 20);
+            const warningBanner = document.getElementById('resultsWarning');
+
+            document.getElementById('pimResultsSummary').textContent = results.length > 0
+                ? `${displayCount} shown${hasMore ? ` of 20+` : ''}`
+                : 'No matches';
+
+            if (hasMore) {
+                warningBanner.className = "warning-red";
+                warningBanner.innerHTML = "⚠️ Showing the first 20 matches. Add Block, Floor or Flat to narrow the result set.";
+                warningBanner.style.display = "block";
+            } else if (results.length > 0) {
+                warningBanner.className = "warning-green";
+                warningBanner.innerHTML = `✅ Found ${results.length} match${results.length === 1 ? '' : 'es'}.`;
+                warningBanner.style.display = "block";
+            } else {
+                warningBanner.className = "warning-red";
+                warningBanner.innerHTML = "No matching PRNs found." + buildZeroResultHelp({ dev, street, freeFormat, streetNo, block, floor, flat });
+                warningBanner.style.display = "block";
             }
 
-            if (streetNo) { query += " AND HOUSE_NUM_PREFIX LIKE ?"; params.push(`%${streetNo}%`); }
-            if (block) { query += " AND BLOCK COLLATE NOCASE = ?"; params.push(block); } 
-            if (floor) { query += " AND FLOOR COLLATE NOCASE = ?"; params.push(floor); }
-            if (flat) { query += " AND FLAT COLLATE NOCASE = ?"; params.push(flat); }
+            for (let i = 0; i < displayCount; i++) {
+                const row = results[i];
+                const tr = document.createElement('tr');
 
-            query += " LIMIT 21"; 
+                const prnCell = document.createElement('td');
+                prnCell.style.display = 'flex';
+                prnCell.style.alignItems = 'center';
 
-            try {
-                const tbody = document.getElementById('resultsTableBody'); tbody.innerHTML = "";
-                const results = await queryAddressDatabase(query, params);
+                const prnLink = document.createElement('a');
+                prnLink.className = 'prn-link';
+                prnLink.textContent = row.PRN || '';
+                prnLink.id = 'pim-prn-' + i;
+                prnLink.addEventListener('click', () => launchUsseSearch(row.PRN));
 
-                let displayCount = Math.min(results.length, 20);
-                const warningBanner = document.getElementById('resultsWarning');
+                const copyBtn = document.createElement('button');
+                copyBtn.className = 'pim-icon-copy-btn';
+                copyBtn.title = 'Copy PRN';
+                copyBtn.innerHTML = '<svg width="15" height="15"><use href="#icon-copy"></use></svg>';
+                copyBtn.addEventListener('click', () => copyText(prnLink.id, copyBtn));
 
-                document.getElementById('pimResultsSummary').textContent = results.length > 0
-                    ? `${Math.min(results.length, 20)} shown${results.length > 20 ? ` of 20+` : ''}`
-                    : 'No matches';
+                prnCell.appendChild(prnLink);
+                prnCell.appendChild(copyBtn);
 
-                if (results.length > 20) {
-                    warningBanner.className = "warning-red";
-                    warningBanner.innerHTML = "⚠️ Showing the first 20 matches. Add Block, Floor or Flat to narrow the result set.";
-                    warningBanner.style.display = "block";
-                } else if (results.length > 0) {
-                    warningBanner.className = "warning-green";
-                    warningBanner.innerHTML = `✅ Found ${results.length} match${results.length === 1 ? '' : 'es'}.`;
-                    warningBanner.style.display = "block";
-                } else {
-                    warningBanner.className = "warning-red";
-                    warningBanner.innerHTML = "No matching PRNs found." + buildZeroResultHelp({ dev, street, freeFormat, streetNo, block, floor, flat });
-                    warningBanner.style.display = "block";
-                }
+                const engCell = document.createElement('td');
+                engCell.textContent = row.FREE_FORMAT_ADDR_ENG || 'N/A';
 
-                for (let i = 0; i < displayCount; i++) {
-                    const row = results[i];
-                    const tr = document.createElement('tr');
+                const chiCell = document.createElement('td');
+                chiCell.textContent = row.FREE_FORMAT_ADDR_CHN || 'N/A';
 
-                    const prnCell = document.createElement('td');
-                    prnCell.style.display = 'flex';
-                    prnCell.style.alignItems = 'center';
+                tr.appendChild(prnCell);
+                tr.appendChild(engCell);
+                tr.appendChild(chiCell);
+                tbody.appendChild(tr);
+            }
 
-                    const prnLink = document.createElement('a');
-                    prnLink.className = 'prn-link';
-                    prnLink.textContent = row.PRN || '';
-                    prnLink.id = 'pim-prn-' + i;
-                    prnLink.addEventListener('click', () => launchUsseSearch(row.PRN));
+            if (results.length === 0) tbody.innerHTML = `<tr><td colspan="3" style="text-align:center; color: #64748b; padding: 20px;">No matching PRNs found for this combination. Try broadening your search or check your spelling.</td></tr>`;
+            document.getElementById('pimResultsCard').style.display = 'block';
 
-                    const copyBtn = document.createElement('button');
-                    copyBtn.className = 'pim-icon-copy-btn';
-                    copyBtn.title = 'Copy PRN';
-                    copyBtn.innerHTML = '<svg width="15" height="15"><use href="#icon-copy"></use></svg>';
-                    copyBtn.addEventListener('click', () => copyText(prnLink.id, copyBtn));
-
-                    prnCell.appendChild(prnLink);
-                    prnCell.appendChild(copyBtn);
-
-                    const engCell = document.createElement('td');
-                    engCell.textContent = row.FREE_FORMAT_ADDR_ENG || 'N/A';
-
-                    const chiCell = document.createElement('td');
-                    chiCell.textContent = row.FREE_FORMAT_ADDR_CHN || 'N/A';
-
-                    tr.appendChild(prnCell);
-                    tr.appendChild(engCell);
-                    tr.appendChild(chiCell);
-                    tbody.appendChild(tr);
-                }
-
-                if (results.length === 0) tbody.innerHTML = `<tr><td colspan="3" style="text-align:center; color: #64748b; padding: 20px;">No matching PRNs found for this combination. Try broadening your search or check your spelling.</td></tr>`;
-                document.getElementById('pimResultsCard').style.display = 'block';
-
-            } catch (err) { showToast("An error occurred while searching the database."); } 
-            finally { btn.disabled = false; spinner.style.display = 'none'; btnText.textContent = 'Identify PRN'; }
-        }, 10);
+        } catch (err) {
+            showToast(err?.status === 400 ? err.message : "An error occurred while searching the database.");
+        } finally {
+            btn.disabled = false; spinner.style.display = 'none'; btnText.textContent = 'Identify PRN';
+        }
     }
 
 
@@ -2214,13 +1760,15 @@
     async function executePRNSearch(val) {
         prepareUI();
         let row = null; let isLotPrnFallback = false;
-
-        const directRows = await queryAddressDatabase("SELECT * FROM addresses WHERE PRN = ?", [val]);
-        if (directRows.length) row = directRows[0];
-
-        if (!row) {
-            const fallbackRows = await queryAddressDatabase("SELECT * FROM addresses WHERE FIRST_REFERENCE_LOT_PRN = ? LIMIT 1", [val]);
-            if (fallbackRows.length) { row = fallbackRows[0]; isLotPrnFallback = true; }
+        try {
+            const lookup = await lookupAddressByPrn(val);
+            row = lookup?.row || null;
+            isLotPrnFallback = Boolean(lookup?.isLotPrnFallback);
+        } catch (err) {
+            console.error("PRN lookup failed:", err);
+            showToast(err?.status === 400 ? err.message : "Failed to query the online PRN API.");
+            fallbackClearLoading(val);
+            return;
         }
 
         let refPrn = (row && !isLotPrnFallback) ? (row.FIRST_REFERENCE_LOT_PRN ? row.FIRST_REFERENCE_LOT_PRN.toString().trim() : "") : val;
