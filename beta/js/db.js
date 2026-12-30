@@ -2,7 +2,7 @@ import { buildSearchQueryParams, formatManifestVersion } from "./utils.js";
 
 // Replace with your deployed Cloudflare Worker URL (or custom domain, e.g. https://api.yourdomain.com).
 // Can also be overridden at runtime via `window.USSE_API_BASE_URL` for local staging.
-const DEFAULT_API_BASE_URL = "https://usse-prn-api.<YOUR_SUBDOMAIN>.workers.dev";
+const DEFAULT_API_BASE_URL = "https://usse-prn-api.hmc-95b.workers.dev";
 const LOCAL_AUTOCOMPLETE_URL = "autocomplete_dict.json";
 
 let apiReady = false;

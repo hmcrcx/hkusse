@@ -6,7 +6,7 @@ compatibility_date = "2026-01-01"
 ALLOWED_ORIGINS = "https://hmcrcx.github.io"
 ALLOW_LOCALHOST = "true"
 GITHUB_OWNER = "hmcrcx"
-GITHUB_REPO = "universal-spatial-search-engine"
+GITHUB_REPO = "hkusse"
 TRIGGER_KEY = "raw-csvs/_READY"
 # Optional: set to your R2 public URL for autocomplete_dict.json (e.g. https://pub-xxx.r2.dev/public/autocomplete_dict.json)
 PUBLIC_AUTOCOMPLETE_URL = ""
